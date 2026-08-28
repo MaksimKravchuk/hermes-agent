@@ -493,6 +493,65 @@ class TestSensitivePathCheck:
         assert result["status"] == "ok"
 
 
+class TestProtectedInstructionApprovalTransport:
+    """Protected writes honor the operator-selected approval transport."""
+
+    def test_selected_transport_can_grant_one_operation(self, monkeypatch):
+        from tools import approval
+        from tools.file_tools import _request_protected_instruction_approval
+
+        seen = {}
+
+        def present(**kwargs):
+            seen.update(kwargs)
+            return {
+                "selected": True,
+                "choice": "once",
+                "failure": None,
+                "fallback": None,
+                "name": "fixture",
+            }
+
+        monkeypatch.setattr(approval, "_present_with_selected_transport", present)
+        monkeypatch.setattr(approval, "get_current_session_key", lambda: "session-fixture")
+        monkeypatch.setattr(approval, "_gateway_notify_cbs", {})
+        monkeypatch.setattr(
+            "tools.terminal_tool._get_approval_callback",
+            lambda: (_ for _ in ()).throw(AssertionError("builtin prompt must not run")),
+        )
+
+        assert _request_protected_instruction_approval(["AGENTS.md"]) is None
+        assert seen["pattern_key"] == "protected_instruction_file"
+        assert seen["pattern_keys"] == ["protected_instruction_file"]
+        assert seen["session_key"] == "session-fixture"
+        assert seen["allow_session"] is False
+        assert seen["allow_permanent"] is False
+
+    def test_selected_transport_failure_denies_without_builtin_fallback(self, monkeypatch):
+        from tools import approval
+        from tools.file_tools import _request_protected_instruction_approval
+
+        monkeypatch.setattr(
+            approval,
+            "_present_with_selected_transport",
+            lambda **kwargs: {
+                "selected": True,
+                "choice": "deny",
+                "failure": "timeout",
+                "fallback": None,
+                "name": "fixture",
+            },
+        )
+        monkeypatch.setattr(approval, "get_current_session_key", lambda: "session-fixture")
+        monkeypatch.setattr(approval, "_gateway_notify_cbs", {})
+
+        result = _request_protected_instruction_approval(["AGENTS.md"])
+
+        assert result is not None
+        assert "selected approval transport timed out" in result.lower()
+        assert "Do NOT retry" in result
+
+
 class TestPatchSchemaShape:
     """PATCH_SCHEMA must advertise per-mode required params via description
     text (not JSON-schema ``required``), so strict models like kimi-k2.x stop

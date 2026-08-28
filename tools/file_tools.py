@@ -870,9 +870,6 @@ def _request_protected_instruction_approval(
         return blocked.format(why="requires approval but the approval "
                                   "subsystem is unavailable.")
 
-    # Gateway surface: block on the button round-trip when a notify callback
-    # is registered for this session (Telegram/Discord/Slack). One-operation
-    # only — no session/permanent buttons are offered.
     session_key = _approval.get_current_session_key()
     notify_cb = None
     try:
@@ -880,6 +877,51 @@ def _request_protected_instruction_approval(
             notify_cb = _approval._gateway_notify_cbs.get(session_key)
     except Exception:
         notify_cb = None
+
+    callback = None
+    try:
+        from tools.terminal_tool import _get_approval_callback
+        callback = _get_approval_callback()
+    except Exception:
+        callback = None
+
+    # An explicitly selected plugin transport replaces the built-in prompt for
+    # this gate too. Protected instruction writes deliberately bypass the
+    # ordinary command policy, but presentation is still transport-owned: not
+    # honoring the selected transport leaves headless/remote interactive
+    # sessions waiting on a built-in prompt nobody can receive. The host keeps
+    # the one-operation-only scope and validates the correlated response.
+    transport_attempt = _approval._present_with_selected_transport(
+        command=display,
+        description=description,
+        pattern_key="protected_instruction_file",
+        pattern_keys=["protected_instruction_file"],
+        session_key=session_key,
+        surface="gateway" if notify_cb is not None else "cli",
+        allow_session=False,
+        allow_permanent=False,
+    )
+    if transport_attempt.get("selected"):
+        failure = transport_attempt.get("failure")
+        if failure and transport_attempt.get("fallback") == "builtin":
+            pass
+        elif failure:
+            transport_failure = (
+                "selected approval transport timed out."
+                if failure == "timeout"
+                else f"selected approval transport failed ({failure})."
+            )
+            return blocked.format(
+                why=transport_failure
+            )
+        elif transport_attempt.get("choice") == "once":
+            return None
+        else:
+            return blocked.format(why="was denied by the user.")
+
+    # Gateway surface: block on the button round-trip when a notify callback
+    # is registered for this session (Telegram/Discord/Slack). One-operation
+    # only — no session/permanent buttons are offered.
 
     if notify_cb is not None:
         approval_data = {
@@ -909,13 +951,6 @@ def _request_protected_instruction_approval(
         return blocked.format(why="was denied by the user.")
 
     # CLI surface: per-thread approval callback (prompt_toolkit panel).
-    callback = None
-    try:
-        from tools.terminal_tool import _get_approval_callback
-        callback = _get_approval_callback()
-    except Exception:
-        callback = None
-
     if callback is not None:
         choice = _approval.prompt_dangerous_approval(
             display, description,
