@@ -858,6 +858,15 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_nrm.add_argument("--chat-id", required=True)
     p_nrm.add_argument("--thread-id", default=None)
 
+    p_approval_list = sub.add_parser("approval-list")
+    p_approval_list.add_argument("--task", default=None)
+    p_approval_decide = sub.add_parser("approval-decide")
+    p_approval_decide.add_argument("request_id")
+    p_approval_decide.add_argument("choice", choices=("once", "deny"))
+    p_approval_decide.add_argument("--task", required=True)
+    p_approval_decide.add_argument("--run", required=True, type=int)
+    p_approval_decide.add_argument("--session", required=True)
+
     # --- log ---
     p_log = sub.add_parser(
         "log",
@@ -1147,6 +1156,8 @@ def kanban_command(args: argparse.Namespace) -> int:
             "notify-subscribe":   _cmd_notify_subscribe,
             "notify-list":        _cmd_notify_list,
             "notify-unsubscribe": _cmd_notify_unsubscribe,
+            "approval-list":      _cmd_approval_list,
+            "approval-decide":    _cmd_approval_decide,
             "context":  _cmd_context,
             "specify":  _cmd_specify,
             "decompose":  _cmd_decompose,
@@ -2118,6 +2129,43 @@ def _cmd_comment(args: argparse.Namespace) -> int:
     with kb.connect_closing() as conn:
         kb.add_comment(conn, args.task_id, author, body)
     print(f"Comment added to {args.task_id}")
+    return 0
+
+
+def _cmd_approval_list(args: argparse.Namespace) -> int:
+    with kb.connect_closing() as conn:
+        rows = kb.list_pending_protected_write_approvals(conn, task_id=args.task)
+    if not rows:
+        print("No pending protected-write approvals.")
+        return 0
+    for row in rows:
+        print(
+            f"{row['request_id']} task={row['task_id']} run={row['run_id']} "
+            f"session={row['session_id']} expires={row['expires_at']}"
+        )
+        print(f"  {row['command']}")
+        print(f"  {row['description']}")
+    return 0
+
+
+def _cmd_approval_decide(args: argparse.Namespace) -> int:
+    with kb.connect_closing() as conn:
+        accepted = kb.decide_protected_write_approval(
+            conn,
+            request_id=args.request_id,
+            choice=args.choice,
+            decided_by=_profile_author(),
+            task_id=args.task,
+            run_id=args.run,
+            session_id=args.session,
+        )
+    if not accepted:
+        print(
+            "kanban: approval request is missing, expired, stale, or already decided",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"Protected-write approval {args.request_id}: {args.choice}")
     return 0
 
 

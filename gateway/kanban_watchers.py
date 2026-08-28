@@ -263,7 +263,7 @@ class GatewayKanbanWatchersMixin:
         # but is not a block (see kanban_db.request_review); the task is not
         # archived, so the subscription stays alive and later review
         # cycles keep notifying.
-        TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
+        TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested", "approval_requested")
         # Subscriptions are removed only when the task reaches the irreversible
         # archived status. ``done`` is reversible in review/controller flows,
         # so removing its subscription would silence a later reopen. We used
@@ -687,6 +687,24 @@ class GatewayKanbanWatchersMixin:
                                 f"🛑 {board_tag}{tag}Kanban {sub['task_id']} routed to TRIAGE"
                                 f" — needs a human decision{rc}{reason}"
                             )
+                        elif kind == "approval_requested":
+                            payload = ev.payload or {}
+                            request_id = str(payload.get("request_id") or "")
+                            run_id = int(payload.get("run_id") or 0)
+                            session_id = str(payload.get("session_id") or "")
+                            description = str(payload.get("description") or "protected write")[:240]
+                            if not request_id or not run_id or not session_id:
+                                continue
+                            msg = (
+                                f"🔐 {board_tag}{tag}Kanban {sub['task_id']} needs one-time "
+                                f"protected-write approval\n{description}\n"
+                                f"Approve: /kanban --board {board_slug} approval-decide "
+                                f"{request_id} once --task {sub['task_id']} --run {run_id} "
+                                f"--session {session_id}\n"
+                                f"Deny: /kanban --board {board_slug} approval-decide "
+                                f"{request_id} deny --task {sub['task_id']} --run {run_id} "
+                                f"--session {session_id}"
+                            )
                         else:
                             # archived / unblocked are claimed by TERMINAL_KINDS
                             # (so the cursor advances past them and they can't
@@ -759,6 +777,17 @@ class GatewayKanbanWatchersMixin:
                                 "kanban notifier: delivered %s event for %s to %s/%s on board %s",
                                 kind, sub["task_id"], platform_str, sub["chat_id"], board_slug,
                             )
+                            if kind == "approval_requested":
+                                payload = ev.payload or {}
+                                await asyncio.to_thread(
+                                    self._kanban_mark_approval_delivered,
+                                    board_slug,
+                                    str(payload.get("request_id") or ""),
+                                    sub["task_id"],
+                                    int(payload.get("run_id") or 0),
+                                    str(payload.get("session_id") or ""),
+                                    platform_str,
+                                )
                             # After delivering the text notification, surface
                             # any artifact paths the worker referenced in
                             # ``kanban_complete(summary=..., artifacts=[...])``
@@ -1136,6 +1165,31 @@ class GatewayKanbanWatchersMixin:
                 chat_id=sub["chat_id"],
                 thread_id=sub.get("thread_id") or "",
             )
+        finally:
+            conn.close()
+
+    def _kanban_mark_approval_delivered(
+        self,
+        board: Optional[str],
+        request_id: str,
+        task_id: str,
+        run_id: int,
+        session_id: str,
+        platform: str,
+    ) -> None:
+        from hermes_cli import kanban_db as _kb
+
+        conn = _kb.connect(board=board)
+        try:
+            if not _kb.mark_protected_write_approval_delivered(
+                conn,
+                request_id=request_id,
+                task_id=task_id,
+                run_id=run_id,
+                session_id=session_id,
+                platform=platform,
+            ):
+                raise RuntimeError("approval request stale before delivery receipt")
         finally:
             conn.close()
 

@@ -9,6 +9,7 @@ import os
 import posixpath
 import sys
 import threading
+import time
 from pathlib import Path, PurePosixPath
 
 from agent.file_safety import get_read_block_error
@@ -840,6 +841,62 @@ def _protected_instruction_reason(filepath: str, task_id: str = "default",
     return None
 
 
+def _await_kanban_protected_write_approval(
+    *, command: str, description: str, pattern_key: str,
+    pattern_keys: list[str], task_id: str, run_id: int, session_id: str,
+    allow_session: bool, allow_permanent: bool,
+) -> str:
+    """Wait for a durable task-channel decision bound to this worker run."""
+    del allow_session, allow_permanent
+    try:
+        from tools import approval
+        from hermes_cli import kanban_db
+        from hermes_cli.approval_transport import ApprovalRequest
+
+        timeout_seconds = approval._get_approval_timeout()
+        request = ApprovalRequest.create(
+            command=redact_sensitive_text(command, force=True),
+            description=redact_sensitive_text(description, force=True),
+            pattern_key=pattern_key,
+            pattern_keys=tuple(pattern_keys),
+            session_key=session_id,
+            surface="kanban",
+            allow_session=False,
+            allow_permanent=False,
+            timeout_seconds=timeout_seconds,
+        )
+        with kanban_db.connect_closing() as conn:
+            kanban_db.create_protected_write_approval(
+                conn, request_id=request.request_id, request_digest=request.digest,
+                task_id=task_id, run_id=run_id, session_id=session_id,
+                command=request.command, description=request.description,
+                timeout_seconds=timeout_seconds,
+            )
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            with kanban_db.connect_closing() as conn:
+                choice = kanban_db.consume_protected_write_approval(
+                    conn, request_id=request.request_id,
+                    request_digest=request.digest, task_id=task_id,
+                    run_id=run_id, session_id=session_id,
+                    consumer_pid=os.getpid(),
+                )
+            if choice is not None:
+                return choice
+            if time.monotonic() >= deadline:
+                with kanban_db.connect_closing() as conn:
+                    return kanban_db.consume_protected_write_approval(
+                        conn, request_id=request.request_id,
+                        request_digest=request.digest, task_id=task_id,
+                        run_id=run_id, session_id=session_id,
+                        consumer_pid=os.getpid(),
+                    ) or "timeout"
+            time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+    except Exception:
+        logger.warning("Kanban protected-write approval transport failed", exc_info=True)
+        return "error"
+
+
 def _request_protected_instruction_approval(
         reasons: list[str], task_id: str = "default") -> str | None:
     """Ask the human to approve a write to protected instruction file(s).
@@ -884,6 +941,32 @@ def _request_protected_instruction_approval(
         callback = _get_approval_callback()
     except Exception:
         callback = None
+
+    kanban_task_id = os.environ.get("HERMES_KANBAN_TASK", "").strip()
+    if kanban_task_id:
+        session_id = os.environ.get("HERMES_SESSION_ID", "").strip() or session_key
+        try:
+            run_id = int(os.environ.get("HERMES_KANBAN_RUN_ID", "").strip())
+        except (TypeError, ValueError):
+            run_id = 0
+        if not session_id or run_id <= 0:
+            return blocked.format(
+                why="requires approval but the kanban task/run/session identity is incomplete."
+            )
+        choice = _await_kanban_protected_write_approval(
+            command=display, description=description,
+            pattern_key="protected_instruction_file",
+            pattern_keys=["protected_instruction_file"],
+            task_id=kanban_task_id, run_id=run_id, session_id=session_id,
+            allow_session=False, allow_permanent=False,
+        )
+        if choice == "once":
+            return None
+        if choice == "timeout":
+            return blocked.format(why="kanban approval transport timed out.")
+        if choice == "deny":
+            return blocked.format(why="was denied by the user.")
+        return blocked.format(why="kanban approval transport failed.")
 
     # An explicitly selected plugin transport replaces the built-in prompt for
     # this gate too. Protected instruction writes deliberately bypass the

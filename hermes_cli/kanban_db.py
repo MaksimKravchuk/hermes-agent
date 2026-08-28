@@ -83,6 +83,7 @@ import subprocess
 import sys
 import threading
 import logging
+import uuid
 import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
@@ -1448,6 +1449,24 @@ CREATE TABLE IF NOT EXISTS task_events (
     created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS protected_write_approvals (
+    request_id      TEXT PRIMARY KEY,
+    request_digest  TEXT NOT NULL,
+    task_id         TEXT NOT NULL,
+    run_id          INTEGER NOT NULL,
+    session_id      TEXT NOT NULL,
+    command         TEXT NOT NULL,
+    description     TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending',
+    choice          TEXT,
+    decided_by      TEXT,
+    created_at      INTEGER NOT NULL,
+    expires_at      INTEGER NOT NULL,
+    delivered_at    INTEGER,
+    decided_at      INTEGER,
+    consumed_at     INTEGER
+);
+
 -- Historical attempt record. Each time the dispatcher claims a task, a
 -- new row is created here; claim state, PID, heartbeat, runtime cap,
 -- and structured summary all live on the run, not the task. Multiple
@@ -1465,6 +1484,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
     claim_lock          TEXT,
     claim_expires       INTEGER,
     worker_pid          INTEGER,
+    worker_session_id   TEXT,
     max_runtime_seconds INTEGER,
     last_heartbeat_at   INTEGER,
     started_at          INTEGER NOT NULL,
@@ -1520,6 +1540,8 @@ CREATE INDEX IF NOT EXISTS idx_links_child           ON task_links(child_id);
 CREATE INDEX IF NOT EXISTS idx_links_parent          ON task_links(parent_id);
 CREATE INDEX IF NOT EXISTS idx_comments_task         ON task_comments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_task           ON task_events(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_protected_approvals_task
+    ON protected_write_approvals(task_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
@@ -2673,6 +2695,16 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         _add_column_if_missing(
             conn, "tasks", "session_id", "session_id TEXT"
         )
+
+    runs_table_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_runs'"
+    ).fetchone()
+    if runs_table_exists:
+        run_cols = {row["name"] for row in conn.execute("PRAGMA table_info(task_runs)")}
+        if "worker_session_id" not in run_cols:
+            _add_column_if_missing(
+                conn, "task_runs", "worker_session_id", "worker_session_id TEXT"
+            )
 
     if "block_kind" not in cols:
         # Typed block reason (VALID_BLOCK_KINDS) or NULL for legacy/un-typed
@@ -4330,6 +4362,313 @@ def _append_event(
         "VALUES (?, ?, ?, ?, ?)",
         (task_id, run_id, kind, pl, now),
     )
+
+
+def create_protected_write_approval(
+    conn: sqlite3.Connection,
+    *,
+    request_id: str,
+    request_digest: str,
+    task_id: str,
+    run_id: int,
+    session_id: str,
+    command: str,
+    description: str,
+    timeout_seconds: float,
+) -> None:
+    """Persist a redacted request bound to the exact active worker run."""
+    now = int(time.time())
+    expires_at = now + max(1, int(timeout_seconds))
+    with write_txn(conn):
+        active = conn.execute(
+            "SELECT t.current_run_id, t.assignee, r.task_id, r.status, "
+            "r.worker_pid, r.worker_session_id "
+            "FROM tasks t JOIN task_runs r ON r.id = t.current_run_id "
+            "WHERE t.id = ? AND t.status = 'running'",
+            (task_id,),
+        ).fetchone()
+        if (
+            active is None
+            or int(active["current_run_id"] or 0) != run_id
+            or active["task_id"] != task_id
+            or active["status"] != "running"
+            or active["worker_pid"] is None
+            or int(active["worker_pid"]) != os.getpid()
+            or active["worker_session_id"] != session_id
+            or not session_id.strip()
+        ):
+            raise PermissionError(
+                "protected-write approval is not bound to the active task/run/session worker"
+            )
+        conn.execute(
+            "INSERT INTO protected_write_approvals "
+            "(request_id, request_digest, task_id, run_id, session_id, command, "
+            "description, status, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+            (
+                request_id, request_digest, task_id, run_id, session_id,
+                command, description, now, expires_at,
+            ),
+        )
+        _append_event(
+            conn,
+            task_id,
+            "approval_requested",
+            {
+                "request_id": request_id,
+                "request_digest": request_digest,
+                "run_id": run_id,
+                "session_id": session_id,
+                "command": command,
+                "description": description,
+                "expires_at": expires_at,
+            },
+            run_id=run_id,
+        )
+
+
+def mark_protected_write_approval_delivered(
+    conn: sqlite3.Connection,
+    *,
+    request_id: str,
+    task_id: str,
+    run_id: int,
+    session_id: str,
+    platform: str,
+) -> bool:
+    now = int(time.time())
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT * FROM protected_write_approvals WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()
+        if (
+            row is None
+            or row["task_id"] != task_id
+            or int(row["run_id"]) != run_id
+            or row["session_id"] != session_id
+            or row["status"] != "pending"
+            or now >= int(row["expires_at"])
+        ):
+            return False
+        updated = conn.execute(
+            "UPDATE protected_write_approvals SET delivered_at = ? "
+            "WHERE request_id = ? AND delivered_at IS NULL AND status = 'pending'",
+            (now, request_id),
+        )
+        if updated.rowcount == 1:
+            _append_event(
+                conn,
+                task_id,
+                "approval_request_delivered",
+                {
+                    "request_id": request_id,
+                    "request_digest": row["request_digest"],
+                    "run_id": run_id,
+                    "session_id": session_id,
+                    "platform": platform,
+                },
+                run_id=run_id,
+            )
+        return True
+
+
+def list_pending_protected_write_approvals(
+    conn: sqlite3.Connection,
+    *,
+    task_id: Optional[str] = None,
+) -> list[sqlite3.Row]:
+    if task_id:
+        return conn.execute(
+            "SELECT * FROM protected_write_approvals "
+            "WHERE status = 'pending' AND task_id = ? ORDER BY created_at, request_id",
+            (task_id,),
+        ).fetchall()
+    return conn.execute(
+        "SELECT * FROM protected_write_approvals "
+        "WHERE status = 'pending' ORDER BY created_at, request_id"
+    ).fetchall()
+
+
+def _is_worker_process_or_descendant(worker_pid: int) -> bool:
+    if os.getpid() == int(worker_pid):
+        return True
+    try:
+        import psutil
+
+        return any(
+            int(parent.pid) == int(worker_pid)
+            for parent in psutil.Process(os.getpid()).parents()
+        )
+    except Exception:
+        return any(
+            os.environ.get(name)
+            for name in ("HERMES_KANBAN_TASK", "HERMES_AGENT", "AI_AGENT")
+        )
+
+
+def decide_protected_write_approval(
+    conn: sqlite3.Connection,
+    *,
+    request_id: str,
+    choice: str,
+    decided_by: str,
+    task_id: str,
+    run_id: int,
+    session_id: str,
+) -> bool:
+    if choice not in {"once", "deny"}:
+        raise ValueError("protected-write decision must be 'once' or 'deny'")
+    now = int(time.time())
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT a.*, t.current_run_id, t.status AS task_status, "
+            "r.status AS run_status, r.worker_pid "
+            "FROM protected_write_approvals a "
+            "JOIN tasks t ON t.id = a.task_id "
+            "JOIN task_runs r ON r.id = a.run_id "
+            "WHERE a.request_id = ?",
+            (request_id,),
+        ).fetchone()
+        if (
+            row is None
+            or row["status"] != "pending"
+            or now >= int(row["expires_at"])
+            or row["task_id"] != task_id
+            or int(row["run_id"]) != run_id
+            or row["session_id"] != session_id
+            or row["task_status"] != "running"
+            or int(row["current_run_id"] or 0) != run_id
+            or row["run_status"] != "running"
+            or row["worker_pid"] is None
+            or row["delivered_at"] is None
+        ):
+            return False
+        if _is_worker_process_or_descendant(int(row["worker_pid"])):
+            raise PermissionError(
+                "the active worker or its child process cannot decide its own approval"
+            )
+        updated = conn.execute(
+            "UPDATE protected_write_approvals "
+            "SET status = 'decided', choice = ?, decided_by = ?, decided_at = ? "
+            "WHERE request_id = ? AND status = 'pending'",
+            (choice, decided_by, now, request_id),
+        )
+        if updated.rowcount != 1:
+            return False
+        _append_event(
+            conn,
+            task_id,
+            "approval_decided",
+            {
+                "request_id": request_id,
+                "request_digest": row["request_digest"],
+                "run_id": run_id,
+                "session_id": session_id,
+                "choice": choice,
+                "decided_by": decided_by,
+            },
+            run_id=run_id,
+        )
+        return True
+
+
+def consume_protected_write_approval(
+    conn: sqlite3.Connection,
+    *,
+    request_id: str,
+    request_digest: str,
+    task_id: str,
+    run_id: int,
+    session_id: str,
+    consumer_pid: int,
+) -> Optional[str]:
+    now = int(time.time())
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT a.*, t.current_run_id, t.status AS task_status, "
+            "t.worker_pid AS task_worker_pid, t.session_id AS task_session_id, "
+            "r.task_id AS run_task_id, r.status AS run_status, "
+            "r.worker_pid AS run_worker_pid, r.worker_session_id, "
+            "r.profile AS run_profile, t.assignee AS task_profile "
+            "FROM protected_write_approvals a "
+            "LEFT JOIN tasks t ON t.id = a.task_id "
+            "LEFT JOIN task_runs r ON r.id = a.run_id "
+            "WHERE a.request_id = ?",
+            (request_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if (
+            row["request_digest"] != request_digest
+            or row["task_id"] != task_id
+            or int(row["run_id"]) != run_id
+            or row["session_id"] != session_id
+        ):
+            return "deny"
+        payload = {
+            "request_id": request_id,
+            "request_digest": request_digest,
+            "run_id": run_id,
+            "session_id": session_id,
+        }
+        if row["status"] == "pending" and now >= int(row["expires_at"]):
+            updated = conn.execute(
+                "UPDATE protected_write_approvals SET status = 'expired' "
+                "WHERE request_id = ? AND status = 'pending'",
+                (request_id,),
+            )
+            if updated.rowcount == 1:
+                _append_event(
+                    conn, task_id, "approval_decision_timed_out", payload, run_id=run_id
+                )
+            return "timeout"
+        if row["status"] != "decided":
+            return None
+        if now >= int(row["expires_at"]):
+            updated = conn.execute(
+                "UPDATE protected_write_approvals SET status = 'expired' "
+                "WHERE request_id = ? AND status = 'decided'",
+                (request_id,),
+            )
+            if updated.rowcount == 1:
+                _append_event(
+                    conn, task_id, "approval_decision_timed_out", payload, run_id=run_id
+                )
+            return "timeout"
+        active_run = (
+            row["task_status"] == "running"
+            and row["run_task_id"] == task_id
+            and row["current_run_id"] == run_id
+            and row["run_status"] == "running"
+            and row["run_worker_pid"] is not None
+            and row["run_worker_pid"] == row["task_worker_pid"]
+            and row["worker_session_id"] == session_id
+            and row["run_profile"] == row["task_profile"]
+            and int(consumer_pid) == int(row["run_worker_pid"])
+        )
+        if not active_run:
+            updated = conn.execute(
+                "UPDATE protected_write_approvals SET status = 'stale' "
+                "WHERE request_id = ? AND status = 'decided'",
+                (request_id,),
+            )
+            if updated.rowcount == 1:
+                _append_event(conn, task_id, "approval_decision_stale", payload, run_id=run_id)
+            return "deny"
+        choice = row["choice"] if row["choice"] in {"once", "deny"} else "deny"
+        updated = conn.execute(
+            "UPDATE protected_write_approvals SET status = 'consumed', consumed_at = ? "
+            "WHERE request_id = ? AND status = 'decided'",
+            (now, request_id),
+        )
+        if updated.rowcount != 1:
+            return None
+        payload["choice"] = choice
+        _append_event(
+            conn, task_id, "approval_decision_consumed", payload, run_id=run_id
+        )
+        return str(choice)
 
 
 def _end_run(
@@ -9375,6 +9714,28 @@ def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int) -> None:
         _append_event(conn, task_id, "spawned", {"pid": int(pid)}, run_id=run_id)
 
 
+def set_worker_session_id(
+    conn: sqlite3.Connection, task_id: str, session_id: str,
+) -> bool:
+    """Bind an immutable approval session to the active run."""
+    if not session_id.strip():
+        return False
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT current_run_id FROM tasks WHERE id = ? AND status = 'running'",
+            (task_id,),
+        ).fetchone()
+        if not row or not row["current_run_id"]:
+            return False
+        updated = conn.execute(
+            "UPDATE task_runs SET worker_session_id = ? "
+            "WHERE id = ? AND status = 'running' "
+            "AND (worker_session_id IS NULL OR worker_session_id = ?)",
+            (session_id, int(row["current_run_id"]), session_id),
+        )
+        return updated.rowcount == 1
+
+
 def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
     """Reset the unified consecutive-failures counter.
 
@@ -10743,6 +11104,15 @@ def _default_spawn(
 
     profile_arg = normalize_profile_name(task.assignee)
 
+    # A dispatched worker has its own approval identity; it must not reuse the
+    # task's originating notification/session provenance.
+    worker_session_id = None
+    if task.current_run_id is not None:
+        worker_session_id = f"kanban-worker-{uuid.uuid4().hex}"
+        with connect_closing(kanban_db_path(board=board)) as worker_conn:
+            if not set_worker_session_id(worker_conn, task.id, worker_session_id):
+                raise RuntimeError(f"active run disappeared for task {task.id}")
+
     prompt = f"work kanban task {task.id}"
     env = dict(os.environ)
     # The dispatcher is detached from every conversation. Its worker must never
@@ -10773,6 +11143,8 @@ def _default_spawn(
     if task.tenant:
         env["HERMES_TENANT"] = task.tenant
     env["HERMES_KANBAN_TASK"] = task.id
+    if worker_session_id:
+        env["HERMES_SESSION_ID"] = worker_session_id
     env["HERMES_KANBAN_WORKSPACE"] = workspace
     # Tag the worker's session so it lands in state.db as `kanban`, not as an
     # untitled `cli` row. A worker is a dispatcher-owned run whose transcript is
